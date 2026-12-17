@@ -1,211 +1,186 @@
 # Hybrid Encryption System
 
-A complete Python implementation of a hybrid encryption system using industry-standard cryptography.
+**File encryption that combines RSA-2048 key exchange with AES-256-GCM authenticated encryption.**
+
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![cryptography](https://img.shields.io/badge/library-cryptography-2b5b84)
+![Tests](https://img.shields.io/badge/tests-11%20passed-2e7d32)
+
+Asymmetric encryption is safe for sharing keys but slow for bulk data. Symmetric encryption is fast but needs a shared secret. This tool uses each where it is strongest, the same pattern used by TLS, PGP and age:
+
+- every file is encrypted with a **fresh, random AES-256 key** in GCM mode (fast, and it detects tampering);
+- that AES key is then encrypted with the recipient's **RSA-2048 public key** using **OAEP padding with SHA-256**;
+- only the holder of the matching private key can recover the AES key and read the file.
+
+---
+
+## Contents
+
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Encrypted file format](#encrypted-file-format)
+- [Security properties and proof](#security-properties-and-proof)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [Running the tests](#running-the-tests)
+- [Project structure](#project-structure)
+- [Limitations](#limitations)
+
+---
 
 ## Features
 
-- **RSA-2048**: Asymmetric encryption for key exchange
-- **AES-256-GCM**: Symmetric encryption for file data
-- **Hybrid Approach**: RSA encrypts the AES key; AES encrypts the actual file data
-- **Universal File Support**: Handles text files, images, videos, and any binary format
-- **Secure Defaults**: Proper use of OAEP padding with SHA-256 for RSA
-- **Authenticated Encryption**: GCM mode provides both confidentiality and authenticity
-- **CLI Menu Interface**: Easy-to-use command-line application
+| Feature | Detail |
+|---|---|
+| Key generation | RSA-2048 key pair, public exponent 65537, private key saved as PKCS#8 PEM |
+| Bulk encryption | AES-256-GCM with a random 96-bit nonce per file |
+| Key wrapping | RSA-OAEP with MGF1 and SHA-256 |
+| Integrity | GCM's 128-bit authentication tag rejects any modified byte |
+| Cross-system sharing | Encrypt for someone else using only their public key |
+| Two interfaces | Menu-driven command line (`app.py`) and a Tkinter desktop GUI (`gui.py`) with drag-and-drop |
 
-## Project Structure
+## How it works
 
 ```
-hybrid_crypto_app/
-├── app.py              # CLI application and menu interface
-├── crypto_utils.py     # All cryptographic functions
-├── requirements.txt    # Python dependencies
-├── keys/               # Directory for RSA key pair
-│   ├── private.pem     # RSA private key (generated)
-│   └── public.pem      # RSA public key (generated)
-├── encrypted/          # Directory for encrypted files
-└── decrypted/          # Directory for decrypted files (created on use)
+ENCRYPT                                         DECRYPT
+-------                                         -------
+plaintext file                                  encrypted file
+   |                                               |
+   |  random 256-bit AES key  +  random nonce      |  read header
+   v                                               v
+AES-256-GCM  ---> ciphertext + 16-byte tag      RSA-OAEP decrypt with PRIVATE key
+   |                                               |  -> AES key
+   |  AES key --RSA-OAEP(SHA-256)--> wrapped key   v
+   |          with recipient's PUBLIC key       AES-256-GCM decrypt + verify tag
+   v                                               |  (fails if anything changed)
+[key length][wrapped key][nonce][ciphertext+tag]   v
+                                                original plaintext
 ```
 
-## Installation
+The AES key exists only in memory. It is never written to disk unencrypted.
 
-### Prerequisites
-- Python 3.7 or higher
+## Encrypted file format
 
-### Setup
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 bytes | Length of the wrapped AES key, big-endian (always 256 for RSA-2048) |
+| 4 | 256 bytes | AES-256 key encrypted with RSA-OAEP (SHA-256) |
+| 260 | 12 bytes | GCM nonce |
+| 272 | *n* + 16 bytes | AES-GCM ciphertext followed by the 16-byte authentication tag |
 
-1. Navigate to the project directory:
+An encrypted file is therefore always exactly **272 + 16 = 288 bytes larger** than the original. The test suite checks this.
+
+## Security properties and proof
+
+Each claim below is checked by an automated test in [`tests/test_hybrid_crypto.py`](tests/test_hybrid_crypto.py):
+
+| Property | How it is proven | Test |
+|---|---|---|
+| Decryption restores the exact original bytes | Round trip of 0 B, 1 B, 1 KB and 5 MB files | `test_round_trip_restores_exact_bytes` |
+| Output follows the documented format | Header length is 256 and total size is header + data + tag | `test_file_format_matches_specification` |
+| The same file never encrypts the same way twice | Two encryptions of one file are compared | `test_same_file_encrypts_differently_each_time` |
+| Any change to the encrypted data is detected | One bit of ciphertext is flipped; decryption must fail and write nothing | `test_tampered_ciphertext_is_rejected` |
+| The nonce cannot be swapped or altered | One bit of the nonce is flipped; decryption must fail | `test_tampered_nonce_is_rejected` |
+| Only the right private key can decrypt | A second, unrelated key pair tries and fails | `test_wrong_private_key_cannot_decrypt` |
+| Malformed input is handled safely | A 2-byte file is rejected without crashing | `test_truncated_file_is_rejected` |
+| Files can be sent to another person | Encrypted with the recipient's public key; only the recipient can open it | `test_encrypt_for_another_recipient` |
+
+Test run (Python 3.13, cryptography 51, Windows 11):
+
+```
+tests/test_hybrid_crypto.py::test_round_trip_restores_exact_bytes[0] PASSED
+tests/test_hybrid_crypto.py::test_round_trip_restores_exact_bytes[1] PASSED
+tests/test_hybrid_crypto.py::test_round_trip_restores_exact_bytes[1024] PASSED
+tests/test_hybrid_crypto.py::test_round_trip_restores_exact_bytes[5242880] PASSED
+tests/test_hybrid_crypto.py::test_file_format_matches_specification PASSED
+tests/test_hybrid_crypto.py::test_same_file_encrypts_differently_each_time PASSED
+tests/test_hybrid_crypto.py::test_tampered_ciphertext_is_rejected PASSED
+tests/test_hybrid_crypto.py::test_tampered_nonce_is_rejected PASSED
+tests/test_hybrid_crypto.py::test_wrong_private_key_cannot_decrypt PASSED
+tests/test_hybrid_crypto.py::test_truncated_file_is_rejected PASSED
+tests/test_hybrid_crypto.py::test_encrypt_for_another_recipient PASSED
+============================= 11 passed in 5.68s ==============================
+```
+
+## Quick start
+
+Requires Python 3.11 or newer.
+
 ```bash
-cd hybrid_crypto_app
-```
-
-2. Install dependencies:
-```bash
+git clone https://github.com/Funkevi/Hybrid-Encryption-System.git
+cd Hybrid-Encryption-System
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
+python launcher.py        # choose the command line or the GUI
 ```
 
 ## Usage
 
-### Running the Application
+### Command line
 
 ```bash
 python app.py
 ```
 
-### Menu Options
-
-#### 1. Generate RSA Keys (RSA-2048)
-- Generates a new RSA-2048 key pair
-- Saves private key to `keys/private.pem` (with restricted 600 permissions)
-- Saves public key to `keys/public.pem`
-- **Note**: Generates unique keys each time (warns before overwriting)
-
-#### 2. Encrypt File
-- Encrypts any file type (text, image, video, binary, etc.)
-- Process:
-  1. Generates random AES-256 key
-  2. Generates random 12-byte nonce
-  3. Encrypts file with AES-256-GCM
-  4. Encrypts AES key with RSA-2048 public key (OAEP + SHA-256)
-  5. Saves encrypted file with format: `[key_length][encrypted_key][nonce][encrypted_data]`
-- Supports custom output path or default to `encrypted/` directory
-
-#### 3. Decrypt File
-- Decrypts encrypted files
-- Process:
-  1. Reads encrypted file format
-  2. Decrypts AES key with RSA-2048 private key
-  3. Decrypts file data with AES-256-GCM
-  4. Restores original file bit-perfectly
-- Supports custom output path or default to `decrypted/` directory
-
-#### 4. Exit
-- Cleanly exits the application
-
-## Encryption Format
-
-The encrypted file format is structured as follows:
-
 ```
-[4 bytes: Big-endian encrypted AES key length]
-[N bytes: Encrypted AES-256 key (RSA OAEP with SHA-256)]
-[12 bytes: AES-GCM nonce]
-[M bytes: Encrypted file data (AES-256-GCM)]
+============================================================
+     HYBRID ENCRYPTION SYSTEM (RSA-2048 + AES-256-GCM)
+============================================================
+[MENU]
+1. Generate RSA Keys (RSA-2048)
+2. Encrypt File
+3. Decrypt File
+4. Exit
 ```
 
-This format allows for proper decryption of the AES key and subsequent file data.
+1. **Generate RSA Keys** creates `keys/private.pem` and `keys/public.pem`.
+2. **Encrypt File** asks for an input path and writes the encrypted file.
+3. **Decrypt File** asks for an encrypted file and writes the recovered original.
 
-## Cryptographic Details
+### Desktop GUI
 
-### RSA-2048 Configuration
-- **Key Size**: 2048 bits
-- **Public Exponent**: 65537
-- **Padding**: OAEP with SHA-256
-- **Format**: PEM with PKCS8 encoding
-- **Serialization**: Uses `cryptography` library's standard serialization
-
-### AES-256-GCM Configuration
-- **Key Size**: 256 bits (32 bytes)
-- **Nonce Size**: 96 bits (12 bytes) - optimal for GCM
-- **Authentication**: Built-in with GCM mode
-- **Associated Data**: None (file data only)
-
-### Security Properties
-- **Confidentiality**: Provided by AES-256-GCM
-- **Authenticity**: Provided by GCM authentication tag
-- **Integrity**: Verified by GCM during decryption
-- **Key Exchange**: RSA-2048 OAEP ensures secure AES key protection
-
-## Code Quality
-
-- **Clean Architecture**: Separation of concerns (crypto logic vs. CLI)
-- **Error Handling**: Comprehensive exception handling with user-friendly messages
-- **Reusable Functions**: Modular design for easy integration
-- **No Hardcoded Secrets**: All cryptographic operations use random values
-- **Well-Commented**: Clear documentation of all functions
-- **Security Best Practices**: Proper use of cryptographic primitives
-
-## Example Workflow
-
-```
-1. Start the application:
-   python app.py
-
-2. Generate RSA keys:
-   Select option 1
-   Keys generated: keys/private.pem, keys/public.pem
-
-3. Encrypt a file:
-   Select option 2
-   Enter file path: /path/to/myfile.txt
-   Output file: encrypted/myfile.txt.encrypted
-
-4. Decrypt the file:
-   Select option 3
-   Enter encrypted file: encrypted/myfile.txt.encrypted
-   Output file: decrypted/myfile.txt
-
-5. Verify original and decrypted files are identical
+```bash
+python gui.py
 ```
 
-## Security Considerations
+The GUI generates, exports and imports keys, encrypts files (drag and drop supported) and encrypts short text.
 
-### Keys
-- **Private Key**: Stored with 600 permissions (readable only by owner)
-- **Public Key**: Can be shared or distributed securely
-- **Regeneration**: New keys override old ones (with confirmation)
+### Sending a file to someone else
 
-### Encryption
-- **Random AES Key**: Generated for each encryption operation
-- **Random Nonce**: Generated for each encryption operation
-- **No Key Reuse**: Each file gets unique encryption parameters
+1. The recipient generates a key pair and sends you **only** `public.pem`.
+2. You encrypt the file with their public key.
+3. They decrypt it with their `private.pem`, which never leaves their machine.
 
-### File Integrity
-- **GCM Authentication**: Detects any tampering or corruption
-- **Decryption Verification**: Fails if file is corrupted or key is wrong
-- **Bit-Perfect Restoration**: Original file is restored exactly
+See [`CROSS_SYSTEM.md`](CROSS_SYSTEM.md) for a step-by-step walkthrough.
 
-## Dependencies
+## Running the tests
 
-- **cryptography** (>= 41.0.0): Industry-standard Python cryptography library
-  - Provides secure implementations of RSA, AES, AESGCM
-  - Uses OpenSSL backend
-  - FIPS 140-2 compliant algorithms
+```bash
+pip install pytest
+python -m pytest -v tests
+```
+
+Every test generates throwaway keys in a temporary folder, so your own keys are never read or changed.
+
+## Project structure
+
+```
+Hybrid-Encryption-System/
+├── crypto_utils.py          # HybridCrypto: key generation, encrypt, decrypt
+├── app.py                   # Menu-driven command-line interface
+├── gui.py                   # Tkinter desktop interface
+├── launcher.py              # Choose CLI or GUI
+├── tests/
+│   └── test_hybrid_crypto.py
+├── CROSS_SYSTEM.md          # Sharing encrypted files between machines
+├── QUICKSTART.md
+└── requirements.txt
+```
 
 ## Limitations
 
-- Single RSA key pair per installation (for this basic version)
-- No key rotation mechanism (can be added)
-- No batch encryption (processes one file at a time)
-- No password protection on private key (can be added)
-
-## Future Enhancements
-
-- Support for password-protected private keys
-- Batch file encryption/decryption
-- File compression before encryption
-- Key rotation utilities
-- Digital signatures (RSA-PSS)
-- Multi-recipient encryption
-
-## Legal and Compliance
-
-This implementation uses:
-- **NIST-approved algorithms** (RSA-2048, AES-256, SHA-256)
-- **Industry-standard cryptography library** (cryptography.io)
-- **Proper cryptographic primitives** (no custom implementations)
-
-## License
-
-This code is provided as-is for educational and professional use.
-
-## Support
-
-For issues or questions:
-1. Verify cryptography library is installed: `pip show cryptography`
-2. Check that keys exist before encryption/decryption
-3. Ensure files are readable/writable with proper permissions
-4. Verify encrypted files haven't been tampered with
-
----
-
-**Note**: This is a production-ready implementation suitable for real-world encryption scenarios. Always protect your private keys and backup important encrypted files.
+- **The private key is stored unencrypted** (PKCS#8 PEM, file mode 600). Protect it like a password; a passphrase option is planned.
+- **The whole file is read into memory.** Very large files (several GB) would need a streaming mode.
+- **No sender authentication.** Encryption proves who can *read* a file, not who *wrote* it. Signing with the sender's key would add that.
+- **Educational project.** It uses the well-reviewed `cryptography` library and standard constructions, but it has not been independently audited.

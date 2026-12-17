@@ -1,0 +1,12 @@
+# Never publish key material
+keys/
+*.pem
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Encrypted/decrypted working files
+*.enc
